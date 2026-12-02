@@ -6,6 +6,27 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Faster pulls
+
+- A pull of everything keeps a mirror of the remote's sessions in a
+  per-remote cache (`$XDG_CACHE_HOME/claude-hop/pull/<host>-<hash>/`,
+  default `~/.cache/...`). The next pull transfers only what changed on the
+  remote instead of the whole session store, and remaps only files the merge
+  could take, so a pull with little to do takes seconds instead of minutes.
+  The merge into `~/.claude/projects` is unchanged: newer wins, nothing is
+  deleted.
+- The cache is keyed by host and home (renaming a remote keeps it), takes
+  about as much disk as the remote's session store, and is safe to delete.
+  Two pulls can't use one cache at once.
+- `pull --no-cache` fetches everything again, as before. Pulls of named
+  projects don't use the cache, nor does a case-insensitive cache when the
+  remote has paths that differ only in case.
+
+### Fixed
+
+- `pull <project>` of a project outside the remote's home suggested a
+  `[remotes.<project-dir>.mappings]` snippet instead of naming the remote.
+
 ## [0.4.0] - 2026-07-07
 
 The "field feedback" release: every friction point reported from real

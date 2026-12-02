@@ -1,5 +1,5 @@
 """The pull cache: a full pull keeps the fetched sessions per remote, so the
-next one transfers only what changed. What lands in the session
+next one transfers and remaps only what changed. What lands in the session
 store must be what an uncached pull would put there."""
 
 import json
@@ -52,6 +52,21 @@ def test_cache_location_and_key(tmp_path, monkeypatch):
     assert sync.pull_cache_dir(renamed, tmp_path) == sync.pull_cache_dir(r, tmp_path)
     moved = local_cfg(tmp_path / "elsewhere").remotes["default"]
     assert sync.pull_cache_dir(moved, tmp_path) != sync.pull_cache_dir(r, tmp_path)
+
+
+def test_second_pull_remaps_only_what_changed(homes, not_running, monkeypatch):
+    local, remote = homes
+    make_session(remote, "work/a")
+    b = make_session(remote, "work/b")
+    cfg = local_cfg(remote)
+    sync.pull(cfg, local_home=local, confirm=no)
+    calls = spy_remaps(monkeypatch)
+    assert sync.pull(cfg, local_home=local, confirm=no).total_files == 0
+    assert calls == []
+    b.write_text(b.read_text() + "more\n")
+    assert sync.pull(cfg, local_home=local, confirm=no).total_files == 1
+    assert calls == ["s1.jsonl"]
+    assert local_out(local, "work/b").read_text().endswith("more\n")
 
 
 def test_remote_deletion_leaves_the_local_copy(homes, not_running):

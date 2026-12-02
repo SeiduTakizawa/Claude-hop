@@ -71,7 +71,7 @@ then pull reproduces your files byte for byte.
 | `claude-hop status [REMOTE]` | Table of local projects, session counts, and the remapped name each gets on the remote; flags ambiguous mappings. |
 | `claude-hop diff [REMOTE]` | What would sync, in both directions, without writing anything. |
 | `claude-hop push [REMOTE]` | Send local sessions to a remote machine. `--all` pushes to every remote. |
-| `claude-hop pull [REMOTE]` | Fetch a remote's sessions and merge them in. `--all` pulls from every remote. |
+| `claude-hop pull [REMOTE]` | Fetch a remote's sessions and merge them in. `--all` pulls from every remote; `--no-cache` fetches everything again. |
 | `claude-hop doctor [REMOTE]` | Environment checks: SSH, rsync versions, config, running Claude Code, stale staging dirs. Checks every remote by default. |
 | `claude-hop remotes` | List configured remotes (`--check` probes them over SSH). |
 | `claude-hop remotes add/remove/rename` | Manage remotes; `add` runs the same wizard as init. |
@@ -124,6 +124,17 @@ extras (history/agents/skills) are skipped.
   with `--delete` — a sync can only add or update sessions, never remove.
 - **Staging, not in-place.** Remapping happens in a temp dir;
   `~/.claude/projects/` is only ever touched by the merge itself.
+- **Pull cache.** A pull of everything keeps a mirror of the remote's
+  sessions in `~/.cache/claude-hop/pull/` (`$XDG_CACHE_HOME` honoured), so
+  the next pull transfers only what changed and remaps only files the merge
+  could take. It is the only thing claude-hop mirrors with `--delete`, it
+  takes about as much disk as the remote's session store, and deleting it is
+  always safe. A pull of named projects, `--no-cache`, or a case-insensitive
+  cache facing remote paths that differ only in case fetch everything into a
+  temp dir instead. Change detection is rsync's size and mtime check: a
+  remote file rewritten at the same size within the same second needs
+  `--no-cache`. `--dry-run` and `diff` update the cache, never your
+  sessions.
 - **Refuses to run alongside Claude Code.** Sessions are flushed to disk on
   exit, so syncing mid-session would miss your latest work. Override with
   `--force` if you know what you're doing.

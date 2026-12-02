@@ -16,9 +16,11 @@ from __future__ import annotations
 import difflib
 import fcntl
 import hashlib
+import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -37,7 +39,7 @@ from claude_hop.projects import (
     find_outside_home,
     git_warnings,
 )
-from claude_hop.remap import PathMapper, encode_path, remap_file, remap_tree
+from claude_hop.remap import REMAP_FORMAT, PathMapper, encode_path, remap_file, remap_tree
 from claude_hop.transport import Transport
 
 _PULL_MARKER = ".claude-hop-pulled"
@@ -176,6 +178,53 @@ def _open_cache(
             shutil.rmtree(raw, ignore_errors=True)
             return None
     return cache
+
+
+def _merge_filter(
+    cache: Path, mapper: PathMapper, raw: Path, staging: Path, dest: Path, verbose: bool
+) -> tuple[Callable[[Path, Path], bool], Callable[[], None]]:
+    """Which cached files a pull has to stage, and how to record a merge.
+
+    Staging everything and letting ``rsync -u`` pick is always right, just
+    slow. A file is left out only when rsync would skip it anyway: the
+    local copy is newer (to the second, as rsync compares), or it has the
+    same mtime and the cached file and the mappings are the ones the last
+    completed merge saw, so the local copy already is its remapped form.
+    """
+    record = cache / "merged.json"
+    fingerprint = {"format": REMAP_FORMAT, "pairs": [list(p) for p in mapper.pairs]}
+    merged: dict | None = None
+    try:
+        state = json.loads(record.read_text())
+        if state["mapper"] == fingerprint and isinstance(state["files"], dict):
+            merged = state["files"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    seen: dict[str, list[int]] = {}
+
+    def wanted(src: Path, out: Path) -> bool:
+        s = src.stat()
+        rel = str(src.relative_to(raw))
+        seen[rel] = [s.st_size, s.st_mtime_ns]
+        if merged is None:
+            return True
+        try:
+            d = os.lstat(dest / out.relative_to(staging))
+        except OSError:
+            return True
+        if not stat.S_ISREG(d.st_mode):
+            return True
+        ours, theirs = d.st_mtime_ns // 10**9, s.st_mtime_ns // 10**9
+        if ours > theirs:
+            return verbose  # rsync -u keeps the local copy; staged only to list it
+        return ours < theirs or merged.get(rel) != seen[rel]
+
+    def save() -> None:
+        tmp = record.with_name(record.name + ".tmp")
+        tmp.write_text(json.dumps({"mapper": fingerprint, "files": seen}))
+        os.replace(tmp, record)
+
+    return wanted, save
 
 
 def _noop(_msg: str) -> None:
@@ -343,9 +392,9 @@ def pull(
     when a selection is given.
 
     A pull of everything keeps the fetched sessions in a per-remote cache
-    (``pull_cache_dir``), so the next one transfers only what changed;
-    ``use_cache=False``, a selection, or a cache that can't hold the
-    remote's tree all mean a full fetch into a temp dir. A dry run
+    (``pull_cache_dir``), so the next one transfers and remaps only what
+    changed; ``use_cache=False``, a selection, or a cache that can't hold
+    the remote's tree all mean a full fetch into a temp dir. A dry run
     updates the cache too; it writes nothing to the session store.
     """
     target = resolve_remote(cfg, remote)
@@ -398,7 +447,10 @@ def pull(
             if outside:
                 raise _outside_home_error(outside, target, local_home, pull=True)
         log("remapping paths…")
-        remap_tree(raw, staging, mapper)
+        wanted = merged = None
+        if cache:
+            wanted, merged = _merge_filter(cache, mapper, raw, staging, dest, verbose)
+        remap_tree(raw, staging, mapper, wanted=wanted)
 
         marker = local_home / ".claude" / _PULL_MARKER
         first_pull = not marker.exists()
@@ -422,6 +474,8 @@ def pull(
         if remote_names is None:
             changes += _pull_extras(cfg, transport, local_home, mapper, Path(tmp), dry_run, log)
         if not dry_run:
+            if merged:
+                merged()
             marker.parent.mkdir(parents=True, exist_ok=True)
             marker.touch()
     return SyncReport(changes=changes, dry_run=dry_run, backup=backup, skipped=skipped)
