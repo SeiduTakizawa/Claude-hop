@@ -3,7 +3,8 @@
 Invariants enforced here, not in the CLI:
 - ``~/.claude/projects`` is never mutated in place — remapping happens in a
   staging temp dir, and the only writes to real session dirs go through
-  ``rsync -u`` (newer file wins, never deletes).
+  ``rsync -u`` (newer file wins, never deletes). The pull cache, a private
+  copy of the remote's sessions, is the only thing mirrored with ``--delete``.
 - Refuse to sync while Claude Code is running (it flushes sessions to disk
   on exit), unless ``force=True``.
 - The first pull that would merge into existing local sessions offers a
@@ -13,12 +14,17 @@ Invariants enforced here, not in the CLI:
 from __future__ import annotations
 
 import difflib
+import fcntl
+import hashlib
 import os
 import re
+import shutil
 import subprocess
 import tarfile
 import tempfile
-from collections.abc import Callable, Sequence
+import unicodedata
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -100,6 +106,76 @@ def summarize_changes(changes: list[str]) -> dict[str, ChangeSummary]:
         else:
             summary.updated += 1
     return per_project
+
+
+def pull_cache_dir(remote: Remote, local_home: Path) -> Path:
+    """Where full pulls from ``remote`` keep its sessions between runs.
+    Keyed by host and home, so renaming a remote keeps its cache and
+    pointing it at another machine never reuses the old one. Deleting it
+    is always safe: the next pull fetches everything again."""
+    base = os.environ.get("XDG_CACHE_HOME", "")
+    if not os.path.isabs(base):  # the XDG spec says to ignore relative values
+        base = str(local_home / ".cache")
+    key = hashlib.sha256(f"{remote.host}\0{remote.home}".encode()).hexdigest()[:12]
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", remote.host or "local")
+    return Path(base) / "claude-hop" / "pull" / f"{safe}-{key}"
+
+
+@contextmanager
+def _locked(path: Path) -> Iterator[None]:
+    with open(path, "w") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SyncError(f"another pull is using {path.parent}; wait for it") from None
+        yield
+
+
+def _folds(directory: Path) -> bool:
+    """Whether names in ``directory`` that differ only in case collide."""
+    with tempfile.NamedTemporaryFile(prefix="Case-Probe-", dir=directory) as probe:
+        return os.path.exists(os.path.join(directory, os.path.basename(probe.name).swapcase()))
+
+
+def _clash(paths: Iterable[str]) -> bool:
+    """Whether two of ``paths`` differ only in case or Unicode form."""
+    distinct = set(paths)
+    return len({unicodedata.normalize("NFD", p).casefold() for p in distinct}) < len(distinct)
+
+
+def _open_cache(
+    stack: ExitStack,
+    remote: Remote,
+    local_home: Path,
+    transport: Transport,
+    mapper: PathMapper,
+) -> Path | None:
+    """Lock and return the pull cache for ``remote``, or None when its
+    filesystem can't hold the remote's tree: a ``--delete`` mirror of dirs
+    that differ only in case would keep dropping one side's files."""
+    cache = pull_cache_dir(remote, local_home)
+    dest = _projects_dir(local_home)
+    cache.parent.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    cache.mkdir(parents=True, exist_ok=True)
+    raw, live = (cache / "raw").resolve(), dest.resolve()
+    if raw.is_relative_to(live) or live.is_relative_to(raw):
+        raise SyncError(f"the pull cache {cache} overlaps the session store {dest}")
+    stack.enter_context(_locked(cache / "lock"))
+    for leftover in cache.glob("claude-hop-*"):  # staging of an interrupted pull
+        shutil.rmtree(leftover, ignore_errors=True)
+    if _folds(cache):
+        paths = transport.list_projects()
+        if raw.is_dir():  # an old spelling on disk counts: rsync would keep it
+            paths += [str(p.relative_to(raw)) for p in raw.rglob("*")]
+
+        def mapped(p: str) -> str:
+            project, sep, rest = p.partition("/")
+            return mapper.remap_dirname(project) + sep + rest
+
+        if _clash(paths) or _clash({mapped(p) for p in paths}):
+            shutil.rmtree(raw, ignore_errors=True)
+            return None
+    return cache
 
 
 def _noop(_msg: str) -> None:
@@ -253,6 +329,7 @@ def pull(
     dry_run: bool = False,
     force: bool = False,
     verbose: bool = False,
+    use_cache: bool = True,
     confirm: Callable[[str], bool] = lambda _msg: True,
     log: Callable[[str], None] = _noop,
 ) -> SyncReport:
@@ -264,6 +341,12 @@ def pull(
     mapping and matched against the remote's project list, so a project
     that doesn't exist locally yet is valid. The [sync] extras are skipped
     when a selection is given.
+
+    A pull of everything keeps the fetched sessions in a per-remote cache
+    (``pull_cache_dir``), so the next one transfers only what changed;
+    ``use_cache=False``, a selection, or a cache that can't hold the
+    remote's tree all mean a full fetch into a temp dir. A dry run
+    updates the cache too; it writes nothing to the session store.
     """
     target = resolve_remote(cfg, remote)
     mappings = cfg.merged_mappings(target.name)
@@ -289,20 +372,26 @@ def pull(
         raise SyncError(f"no sessions on the remote ({transport.remote_projects} is missing)")
     mapper = PathMapper.for_pull(local_home, target.home, mappings)
     backup: Path | None = None
-    with tempfile.TemporaryDirectory(prefix="claude-hop-") as tmp:
-        raw = Path(tmp) / "raw"
+    with ExitStack() as stack:
+        cache = None
+        if use_cache and remote_names is None:
+            cache = _open_cache(stack, target, local_home, transport, mapper)
+        tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix="claude-hop-", dir=cache))
+        raw = cache / "raw" if cache else Path(tmp) / "raw"
         staging = Path(tmp) / "projects"
-        raw.mkdir()
+        raw.mkdir(exist_ok=True)
         log("fetching remote sessions…")
         if remote_names is None:
-            transport.rsync(transport.remote_projects_arg + "/", f"{raw}/")
+            transport.rsync(
+                transport.remote_projects_arg + "/", f"{raw}/", mirror=cache is not None
+            )
         else:
             for name in remote_names:
-                target = raw / name
-                target.mkdir(parents=True, exist_ok=True)
+                project = raw / name
+                project.mkdir(parents=True, exist_ok=True)
                 transport.rsync(
                     transport.remote_arg(f"{transport.remote_projects}/{name}") + "/",
-                    f"{target}/",
+                    f"{project}/",
                 )
         if not force:
             outside = find_outside_home(raw, local_home, mapper)
