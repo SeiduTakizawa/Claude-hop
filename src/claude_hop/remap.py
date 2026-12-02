@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import re
 import shutil
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 
 _ENCODE_RE = re.compile(r"[^A-Za-z0-9]")
@@ -127,20 +127,30 @@ class PathMapper:
         return self._enc_re.sub(lambda m: self._enc_table[m.group(0)], name)
 
 
+# Bump whenever remap_text/remap_dirname/remap_file would produce different
+# output for the same input: pulls then remap every cached file again.
+REMAP_FORMAT = 1
+
+
 def remap_tree(
     src_root: Path,
     dest_root: Path,
     mapper: PathMapper,
     only: set[str] | None = None,
+    wanted: Callable[[Path, Path], bool] | None = None,
 ) -> None:
     """Copy a projects tree into ``dest_root``, renaming each project
     directory and rewriting path strings inside every ``.jsonl`` file.
-    ``only`` limits the copy to the named project directories.
+    ``only`` limits the copy to the named project directories. ``wanted``
+    (source file, output file) can leave files out; directories are always
+    created. When several projects remap to one directory, the last in
+    sorted order provides a file they share.
 
     ``src_root`` is never modified; mtimes are preserved so a later
     ``rsync -u`` merge keeps whichever side is newer.
     """
     dest_root.mkdir(parents=True, exist_ok=True)
+    files: dict[Path, Path] = {}  # output -> source
     for proj in sorted(p for p in src_root.iterdir() if p.is_dir()):
         if only is not None and proj.name not in only:
             continue
@@ -150,10 +160,15 @@ def remap_tree(
             out = target / f.relative_to(proj)
             if f.is_dir():
                 out.mkdir(parents=True, exist_ok=True)
-            elif f.suffix == ".jsonl":
-                remap_file(f, out, mapper)
             else:
-                shutil.copy2(f, out)
+                files[out] = f
+    for out, f in files.items():
+        if wanted is not None and not wanted(f, out):
+            continue
+        if f.suffix == ".jsonl":
+            remap_file(f, out, mapper)
+        else:
+            shutil.copy2(f, out)
 
 
 def remap_file(src: Path, out: Path, mapper: PathMapper) -> None:

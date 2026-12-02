@@ -358,6 +358,15 @@ def test_pull_refuses_outside_home_on_remote(homes, not_running):
     assert f'"{local}/proj" = "/mnt/c/Users/tasos/proj"' in message
 
 
+def test_selected_pull_outside_home_names_the_remote(homes, not_running):
+    local, remote = homes
+    outside_project(remote, "/mnt/c/Users/tasos/proj")
+    with pytest.raises(sync.SyncError) as err:
+        sync.pull(local_cfg(remote), local_home=local, projects=["-mnt-c-Users-tasos-proj"])
+    # the snippet names the remote, not the last project fetched
+    assert "[remotes.default.mappings]" in str(err.value)
+
+
 def test_push_git_advisory_reports_dirty_repo(homes, not_running, tmp_path):
     import shutil as _shutil
     import subprocess as _subprocess

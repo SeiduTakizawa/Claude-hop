@@ -23,6 +23,12 @@ def homes(tmp_path):
     return local_home, remote_home
 
 
+@pytest.fixture(autouse=True)
+def _isolated_cache(monkeypatch):
+    """Pull caches land under each test's fake home, never the real one."""
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+
+
 @pytest.fixture
 def not_running(monkeypatch):
     """Pretend Claude Code is not running (the real check would see this session)."""

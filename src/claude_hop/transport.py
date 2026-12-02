@@ -4,12 +4,14 @@
 this machine, and rsync runs purely locally. Integration tests use this;
 it also works for syncing to a mounted disk.
 
-Safety: rsync always runs with ``-u`` (newer file wins) and never with
-``--delete`` — a sync can only add or update, never remove.
+Safety: rsync into a session directory always runs with ``-u`` (newer file
+wins) and never with ``--delete`` — a sync can only add or update, never
+remove. Only claude-hop's own pull cache is mirrored with ``--delete``.
 """
 
 from __future__ import annotations
 
+import os
 import shlex
 import shutil
 import subprocess
@@ -104,6 +106,7 @@ class Transport:
                 ["ssh", self.host, command],
                 capture_output=True,
                 text=True,
+                errors="surrogateescape",
                 timeout=timeout,
             )
         except subprocess.TimeoutExpired as e:
@@ -117,6 +120,20 @@ class Transport:
 
     def remote_arg(self, path: str) -> str:
         return self._remote_arg(path)
+
+    def list_projects(self) -> list[str]:
+        """Every path under the remote projects dir, relative to it."""
+        root = self.remote_projects
+        if not self.host:
+            return [
+                os.path.relpath(os.path.join(d, name), root)
+                for d, dirs, files in os.walk(root)
+                for name in dirs + files
+            ]
+        r = self.run_ssh(f"cd {shlex.quote(root)} && find . -print0", timeout=120)
+        if r.returncode != 0:
+            raise TransportError(f"could not list {root} on {self.host}: {r.stderr.strip()}")
+        return [p[2:] for p in r.stdout.split("\0") if p.startswith("./")]
 
     def remote_exists(self, path: str) -> bool:
         if not self.host:
@@ -142,16 +159,27 @@ class Transport:
             )
 
     def rsync(
-        self, src: str, dst: str, *, dry_run: bool = False, newer_wins: bool = True
+        self,
+        src: str,
+        dst: str,
+        *,
+        dry_run: bool = False,
+        newer_wins: bool = True,
+        mirror: bool = False,
     ) -> list[str]:
         """Merge-copy src into dst; returns rsync's itemized change lines.
 
         ``-u`` keeps whichever file is newer; nothing is ever deleted.
         ``newer_wins=False`` drops ``-u`` — used only for the --verbose
         dry-run that surfaces files a real merge skipped.
+        ``mirror=True`` makes dst an exact copy of src (``--delete``, no
+        ``-u``), with every dir kept writable. It is only for claude-hop's
+        own pull cache, never a session directory.
         """
         cmd = ["rsync", "-a", "--itemize-changes", "--exclude", "*.tmp"]
-        if newer_wins:
+        if mirror:
+            cmd += ["--delete", "--chmod=Du+rwx"]
+        elif newer_wins:
             cmd.append("-u")
         if dry_run:
             cmd.append("--dry-run")
